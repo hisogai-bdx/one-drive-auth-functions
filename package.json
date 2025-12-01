@@ -1,0 +1,30 @@
+{
+  "name": "onedrive-auth-verification",
+  "version": "1.0.0",
+  "description": "ワンタイム同意モデル検証用Azure Functions",
+  "main": "index.js",
+  "scripts": {
+    "start": "func start",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "dependencies": {
+    "@azure/functions": "^4.0.0",
+    "@azure/identity": "^3.4.0",
+    "@azure/keyvault-secrets": "^4.6.0",
+    "axios": "^1.6.0"
+  },
+  "devDependencies": {
+    "@azure/functions": "^4.0.0"
+  },
+  "keywords": [
+    "azure-functions",
+    "onedrive",
+    "authentication",
+    "verification"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
