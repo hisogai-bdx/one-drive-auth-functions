@@ -1,3 +1,4 @@
+const { app } = require('@azure/functions');
 const axios = require('axios');
 const { DefaultAzureCredential } = require('@azure/identity');
 const { SecretClient } = require('@azure/keyvault-secrets');
@@ -9,11 +10,13 @@ const secretClient = new SecretClient(keyVaultUrl, credential);
 
 async function tokenRefreshScheduler(myTimer, context) {
     try {
-        context.log('定期トークン更新スケジューラーが実行されました');
+        context.log('定期トークン更新スケジューラーが実行されました', {
+            scheduleStatus: myTimer?.ScheduleStatus
+        });
 
         // Key Vaultからすべてのリフレッシュトークンを取得
         const refreshTokens = await getAllRefreshTokensFromKeyVault(context);
-        
+
         if (refreshTokens.length === 0) {
             context.log('更新対象のトークンがありません');
             return;
@@ -29,7 +32,7 @@ async function tokenRefreshScheduler(myTimer, context) {
         for (const tokenInfo of refreshTokens) {
             try {
                 const result = await refreshUserToken(tokenInfo.userPrincipalName, tokenInfo.refreshToken, context);
-                
+
                 if (result.success) {
                     successCount++;
                     context.log(`✅ トークンを更新しました: ${tokenInfo.userPrincipalName}`);
@@ -53,11 +56,10 @@ async function tokenRefreshScheduler(myTimer, context) {
 
         // 結果をログに記録
         context.log(`定期トークン更新が完了しました。成功: ${successCount}, 失敗: ${failureCount}`);
-        
+
         if (errors.length > 0) {
             context.log.warn('更新に失敗したトークン:', JSON.stringify(errors, null, 2));
         }
-
     } catch (error) {
         context.log.error('定期トークン更新スケジューラーでエラーが発生しました:', error);
     }
@@ -67,19 +69,19 @@ async function tokenRefreshScheduler(myTimer, context) {
 async function getAllRefreshTokensFromKeyVault(context) {
     try {
         context.log('Key Vaultからすべてのトークンを取得中...');
-        
+
         const refreshTokens = [];
-        
+
         // Key Vaultからすべてのシークレットを取得
         const secrets = secretClient.listPropertiesOfSecrets();
-        
+
         for await (const secretProperties of secrets) {
             // タグでフィルタリング（onedrive_refresh_tokenのタグがあるもののみ）
             if (secretProperties.tags && secretProperties.tags.purpose === 'onedrive_refresh_token') {
                 try {
                     // シークレットの値を取得
                     const secret = await secretClient.getSecret(secretProperties.name);
-                    
+
                     refreshTokens.push({
                         userPrincipalName: secretProperties.name,
                         refreshToken: secret.value,
@@ -93,7 +95,6 @@ async function getAllRefreshTokensFromKeyVault(context) {
 
         context.log(`取得したトークン数: ${refreshTokens.length}`);
         return refreshTokens;
-
     } catch (error) {
         context.log.error('Key Vaultからのトークン取得でエラーが発生しました:', error.message);
         return [];
@@ -104,10 +105,10 @@ async function getAllRefreshTokensFromKeyVault(context) {
 async function refreshUserToken(userPrincipalName, refreshToken, context) {
     try {
         context.log(`トークンを更新中: ${userPrincipalName}`);
-        
+
         // リフレッシュトークンからアクセストークンを取得
         const tokenEndpoint = `https://login.microsoftonline.com/${process.env.TENANT_ID}/oauth2/v2.0/token`;
-        
+
         const tokenData = {
             grant_type: 'refresh_token',
             refresh_token: refreshToken,
@@ -129,33 +130,32 @@ async function refreshUserToken(userPrincipalName, refreshToken, context) {
                 response.data.refresh_token,
                 context
             );
-            
+
             if (!updateResult.success) {
                 return {
                     success: false,
                     error: `Key Vaultへの保存に失敗しました: ${updateResult.error}`
                 };
             }
-            
+
             return {
                 success: true,
                 message: 'トークンが正常に更新されました'
             };
-        } else {
-            // 新しいリフレッシュトークンが返されなかった場合（通常は発生しない）
-            return {
-                success: true,
-                message: 'トークンは既に最新です'
-            };
         }
 
+        // 新しいリフレッシュトークンが返されなかった場合（通常は発生しない）
+        return {
+            success: true,
+            message: 'トークンは既に最新です'
+        };
     } catch (error) {
         context.log.error(`トークン更新でエラーが発生しました: ${userPrincipalName}`, {
             message: error.message,
             status: error.response?.status,
             data: error.response?.data
         });
-        
+
         let errorMessage = 'トークン更新に失敗しました';
         if (error.response?.data?.error) {
             const errorData = error.response.data;
@@ -167,7 +167,7 @@ async function refreshUserToken(userPrincipalName, refreshToken, context) {
                 errorMessage = errorData.error_description || errorData.error;
             }
         }
-        
+
         return {
             success: false,
             error: errorMessage
@@ -179,9 +179,9 @@ async function refreshUserToken(userPrincipalName, refreshToken, context) {
 async function saveRefreshTokenToKeyVault(userPrincipalName, refreshToken, context) {
     try {
         context.log(`Key Vaultにトークンを保存中: ${userPrincipalName}`);
-        
+
         const secretName = userPrincipalName;
-        
+
         await secretClient.setSecret(secretName, refreshToken, {
             tags: {
                 purpose: 'onedrive_refresh_token',
@@ -192,11 +192,10 @@ async function saveRefreshTokenToKeyVault(userPrincipalName, refreshToken, conte
         });
 
         context.log(`トークンが正常に保存されました: ${secretName}`);
-        
+
         return {
             success: true
         };
-
     } catch (error) {
         context.log.error('Key Vault保存でエラーが発生しました:', error.message);
         return {
@@ -206,5 +205,9 @@ async function saveRefreshTokenToKeyVault(userPrincipalName, refreshToken, conte
     }
 }
 
-module.exports = tokenRefreshScheduler;
+app.timer('tokenRefreshScheduler', {
+    schedule: '0 0 2 * * *',
+    handler: tokenRefreshScheduler
+});
+
 

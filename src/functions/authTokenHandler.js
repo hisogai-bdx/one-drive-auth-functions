@@ -1,3 +1,4 @@
+const { app } = require('@azure/functions');
 const axios = require('axios');
 const { DefaultAzureCredential } = require('@azure/identity');
 const { SecretClient } = require('@azure/keyvault-secrets');
@@ -7,26 +8,27 @@ const credential = new DefaultAzureCredential();
 const keyVaultUrl = process.env.KEY_VAULT_URL;
 const secretClient = new SecretClient(keyVaultUrl, credential);
 
-async function authTokenHandler(req, context) {
+async function authTokenHandler(request, context) {
     try {
         context.log('認証トークンハンドラーが呼び出されました');
 
         let authCode, redirect_uri, code_verifier, state;
+        let userInfo; // catch 節で参照するため外側に宣言
 
         // GETリクエストの場合（Microsoftからのリダイレクト）
-        if (req.method === 'GET') {
+        if (request.method === 'GET') {
             context.log('GETリクエストを受信（Microsoftからのリダイレクト）');
-            
+
             // クエリパラメータから認可コードを取得
-            authCode = req.query.code;
-            state = req.query.state;
-            const error = req.query.error;
-            const errorDescription = req.query.error_description;
+            authCode = request.query.get('code');
+            state = request.query.get('state');
+            const error = request.query.get('error');
+            const errorDescription = request.query.get('error_description');
 
             // エラーチェック
             if (error) {
                 context.log.error('認証エラー:', error, errorDescription);
-                
+
                 // エラーをTeamsに通知（stateパラメータから会話情報を取得）
                 let stateData = null;
                 if (state) {
@@ -36,7 +38,7 @@ async function authTokenHandler(req, context) {
                         context.log.warn('stateパラメータの解析に失敗:', e.message);
                     }
                 }
-                
+
                 await sendErrorToTeams({
                     errorCode: error || 'authentication_error',
                     errorDescription: errorDescription || '認証エラーが発生しました',
@@ -45,8 +47,8 @@ async function authTokenHandler(req, context) {
                     conversationId: stateData?.conversationId || null,
                     serviceUrl: stateData?.serviceUrl || null
                 }, context);
-                
-                context.res = {
+
+                return {
                     status: 400,
                     headers: {
                         'Content-Type': 'text/html',
@@ -54,29 +56,29 @@ async function authTokenHandler(req, context) {
                     },
                     body: getErrorHtml(error, errorDescription)
                 };
-                return;
             }
 
             // redirect_uriは認証リンクで指定されたもの（環境変数から取得）
-            redirect_uri = process.env.REDIRECT_URI || `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers.host}${req.url.split('?')[0]}`;
-            
+            const proto = request.headers.get('x-forwarded-proto') || 'https';
+            const host = request.headers.get('host');
+            const path = new URL(request.url).pathname;
+            redirect_uri = process.env.REDIRECT_URI || `${proto}://${host}${path}`;
+
             // PKCEは固定リンクの場合は使わない（またはサーバー側で管理）
             code_verifier = null; // 固定リンクの場合はPKCEを使わない
 
             if (!authCode) {
                 context.log.error('認可コードが提供されていません');
-                
+
                 // エラーをTeamsに通知（ユーザー情報は取得できない）
-                if (req.method === 'GET') {
-                    await sendErrorToTeams({
-                        errorCode: 'invalid_request',
-                        errorDescription: '認可コードが必要です',
-                        userPrincipalName: null,
-                        displayName: null
-                    }, context);
-                }
-                
-                context.res = {
+                await sendErrorToTeams({
+                    errorCode: 'invalid_request',
+                    errorDescription: '認可コードが必要です',
+                    userPrincipalName: null,
+                    displayName: null
+                }, context);
+
+                return {
                     status: 400,
                     headers: {
                         'Content-Type': 'text/html',
@@ -84,22 +86,21 @@ async function authTokenHandler(req, context) {
                     },
                     body: getErrorHtml('invalid_request', '認可コードが必要です')
                 };
-                return;
             }
-        } 
+        }
         // POSTリクエストの場合（既存の処理）
-        else if (req.method === 'POST') {
+        else if (request.method === 'POST') {
             context.log('POSTリクエストを受信');
-            
+
             // リクエストボディの解析
-            const requestBody = await req.json();
+            const requestBody = await request.json();
             authCode = requestBody.authCode;
             redirect_uri = requestBody.redirect_uri;
             code_verifier = requestBody.code_verifier;
 
             if (!authCode) {
                 context.log.error('認可コードが提供されていません');
-                context.res = {
+                return {
                     status: 400,
                     headers: {
                         'Content-Type': 'application/json',
@@ -107,40 +108,38 @@ async function authTokenHandler(req, context) {
                         'Access-Control-Allow-Methods': 'POST, OPTIONS',
                         'Access-Control-Allow-Headers': 'Content-Type'
                     },
-                    body: {
+                    jsonBody: {
                         error: 'invalid_request',
                         error_description: '認可コードが必要です'
                     }
                 };
-                return;
             }
         } else {
-            context.log.error('サポートされていないHTTPメソッド:', req.method);
-            context.res = {
+            context.log.error('サポートされていないHTTPメソッド:', request.method);
+            return {
                 status: 405,
                 headers: {
                     'Content-Type': 'application/json',
                     'Access-Control-Allow-Origin': '*'
                 },
-                body: {
+                jsonBody: {
                     error: 'method_not_allowed',
                     error_description: 'GETまたはPOSTメソッドのみサポートされています'
                 }
             };
-            return;
         }
 
         // トークン交換の実行
         const tokenResponse = await exchangeCodeForTokens(authCode, redirect_uri, code_verifier, context);
-        
+
         if (!tokenResponse.success) {
             const errorResponse = {
                 error: 'token_exchange_failed',
                 error_description: tokenResponse.error
             };
-            
+
             // エラーをTeamsに通知（stateパラメータから会話情報を取得）
-            if (req.method === 'GET') {
+            if (request.method === 'GET') {
                 let stateData = null;
                 if (state) {
                     try {
@@ -149,7 +148,7 @@ async function authTokenHandler(req, context) {
                         context.log.warn('stateパラメータの解析に失敗:', e.message);
                     }
                 }
-                
+
                 await sendErrorToTeams({
                     errorCode: 'token_exchange_failed',
                     errorDescription: tokenResponse.error,
@@ -159,9 +158,9 @@ async function authTokenHandler(req, context) {
                     serviceUrl: stateData?.serviceUrl || null
                 }, context);
             }
-            
-            if (req.method === 'GET') {
-                context.res = {
+
+            if (request.method === 'GET') {
+                return {
                     status: 400,
                     headers: {
                         'Content-Type': 'text/html',
@@ -169,30 +168,29 @@ async function authTokenHandler(req, context) {
                     },
                     body: getErrorHtml(errorResponse.error, errorResponse.error_description)
                 };
-            } else {
-                context.res = {
-                    status: 400,
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Access-Control-Allow-Origin': '*'
-                    },
-                    body: errorResponse
-                };
             }
-            return;
+
+            return {
+                status: 400,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Access-Control-Allow-Origin': '*'
+                },
+                jsonBody: errorResponse
+            };
         }
 
         // ユーザー情報の取得
-        const userInfo = await getUserInfo(tokenResponse.access_token, context);
-        
+        userInfo = await getUserInfo(tokenResponse.access_token, context);
+
         if (!userInfo.success) {
             const errorResponse = {
                 error: 'user_info_failed',
                 error_description: userInfo.error
             };
-            
+
             // エラーをTeamsに通知（ユーザー情報は取得できない）
-            if (req.method === 'GET') {
+            if (request.method === 'GET') {
                 await sendErrorToTeams({
                     errorCode: 'user_info_failed',
                     errorDescription: userInfo.error,
@@ -200,9 +198,9 @@ async function authTokenHandler(req, context) {
                     displayName: null
                 }, context);
             }
-            
-            if (req.method === 'GET') {
-                context.res = {
+
+            if (request.method === 'GET') {
+                return {
                     status: 400,
                     headers: {
                         'Content-Type': 'text/html',
@@ -210,23 +208,22 @@ async function authTokenHandler(req, context) {
                     },
                     body: getErrorHtml(errorResponse.error, errorResponse.error_description)
                 };
-            } else {
-                context.res = {
-                    status: 400,
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Access-Control-Allow-Origin': '*'
-                    },
-                    body: errorResponse
-                };
             }
-            return;
+
+            return {
+                status: 400,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Access-Control-Allow-Origin': '*'
+                },
+                jsonBody: errorResponse
+            };
         }
 
         // リフレッシュトークンをKey Vaultに保存
         const saveResult = await saveRefreshTokenToKeyVault(
-            userInfo.userPrincipalName, 
-            tokenResponse.refresh_token, 
+            userInfo.userPrincipalName,
+            tokenResponse.refresh_token,
             context
         );
 
@@ -235,9 +232,9 @@ async function authTokenHandler(req, context) {
                 error: 'keyvault_save_failed',
                 error_description: saveResult.error
             };
-            
+
             // エラーをTeamsに通知（stateパラメータから会話情報を取得）
-            if (req.method === 'GET') {
+            if (request.method === 'GET') {
                 let stateData = null;
                 if (state) {
                     try {
@@ -246,7 +243,7 @@ async function authTokenHandler(req, context) {
                         context.log.warn('stateパラメータの解析に失敗:', e.message);
                     }
                 }
-                
+
                 await sendErrorToTeams({
                     errorCode: 'keyvault_save_failed',
                     errorDescription: saveResult.error,
@@ -256,9 +253,9 @@ async function authTokenHandler(req, context) {
                     serviceUrl: stateData?.serviceUrl || null
                 }, context);
             }
-            
-            if (req.method === 'GET') {
-                context.res = {
+
+            if (request.method === 'GET') {
+                return {
                     status: 500,
                     headers: {
                         'Content-Type': 'text/html',
@@ -266,24 +263,23 @@ async function authTokenHandler(req, context) {
                     },
                     body: getErrorHtml(errorResponse.error, errorResponse.error_description)
                 };
-            } else {
-                context.res = {
-                    status: 500,
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Access-Control-Allow-Origin': '*'
-                    },
-                    body: errorResponse
-                };
             }
-            return;
+
+            return {
+                status: 500,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Access-Control-Allow-Origin': '*'
+                },
+                jsonBody: errorResponse
+            };
         }
 
         // 成功レスポンス
         context.log(`ユーザー ${userInfo.displayName} のトークンが正常に保存されました`);
 
         // GETリクエストの場合はHTMLレスポンス、POSTリクエストの場合はJSONレスポンス
-        if (req.method === 'GET') {
+        if (request.method === 'GET') {
             // stateパラメータがある場合はTeamsにメッセージを送信
             if (state) {
                 try {
@@ -309,8 +305,8 @@ async function authTokenHandler(req, context) {
                 // （conversationIdとserviceUrlが必要なため）
                 context.log.warn('stateパラメータがないため、Teams通知をスキップします。');
             }
-            
-            context.res = {
+
+            return {
                 status: 200,
                 headers: {
                     'Content-Type': 'text/html',
@@ -318,37 +314,36 @@ async function authTokenHandler(req, context) {
                 },
                 body: getSuccessHtml(userInfo.displayName, userInfo.userPrincipalName)
             };
-        } else {
-            context.res = {
-                status: 200,
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
-                body: {
-                    status: 'Success',
-                    message: `ユーザー ${userInfo.displayName} のトークンが正常に保存されました`,
-                    user: {
-                        displayName: userInfo.displayName,
-                        userPrincipalName: userInfo.userPrincipalName
-                    }
-                }
-            };
         }
 
+        return {
+            status: 200,
+            headers: {
+                'Content-Type': 'application/json',
+                'Access-Control-Allow-Origin': '*'
+            },
+            jsonBody: {
+                status: 'Success',
+                message: `ユーザー ${userInfo.displayName} のトークンが正常に保存されました`,
+                user: {
+                    displayName: userInfo.displayName,
+                    userPrincipalName: userInfo.userPrincipalName
+                }
+            }
+        };
     } catch (error) {
         context.log.error('予期しないエラーが発生しました:', error);
-        
+
         const errorResponse = {
             error: 'internal_server_error',
             error_description: 'サーバー内部エラーが発生しました'
         };
-        
+
         // エラーをTeamsに通知（可能であればユーザー情報を含める）
-        if (req.method === 'GET') {
+        if (request.method === 'GET') {
             let userPrincipalName = null;
             let displayName = null;
-            
+
             try {
                 // エラー発生前に取得できたユーザー情報があれば使用
                 if (typeof userInfo !== 'undefined' && userInfo && userInfo.userPrincipalName) {
@@ -358,17 +353,17 @@ async function authTokenHandler(req, context) {
             } catch (e) {
                 // ユーザー情報の取得に失敗しても続行
             }
-            
+
             await sendErrorToTeams({
                 errorCode: 'internal_server_error',
                 errorDescription: 'サーバー内部エラーが発生しました',
-                userPrincipalName: userPrincipalName,
-                displayName: displayName
+                userPrincipalName,
+                displayName
             }, context);
         }
-        
-        if (req.method === 'GET') {
-            context.res = {
+
+        if (request.method === 'GET') {
+            return {
                 status: 500,
                 headers: {
                     'Content-Type': 'text/html',
@@ -376,16 +371,16 @@ async function authTokenHandler(req, context) {
                 },
                 body: getErrorHtml(errorResponse.error, errorResponse.error_description)
             };
-        } else {
-            context.res = {
-                status: 500,
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
-                body: errorResponse
-            };
         }
+
+        return {
+            status: 500,
+            headers: {
+                'Content-Type': 'application/json',
+                'Access-Control-Allow-Origin': '*'
+            },
+            jsonBody: errorResponse
+        };
     }
 }
 
@@ -393,7 +388,7 @@ async function authTokenHandler(req, context) {
 async function exchangeCodeForTokens(authCode, redirectUri, codeVerifier, context) {
     try {
         const tokenEndpoint = `https://login.microsoftonline.com/${process.env.TENANT_ID}/oauth2/v2.0/token`;
-        
+
         const tokenData = {
             grant_type: 'authorization_code',
             code: authCode,
@@ -408,7 +403,7 @@ async function exchangeCodeForTokens(authCode, redirectUri, codeVerifier, contex
         }
 
         context.log('トークン交換を実行中...');
-        
+
         const response = await axios.post(tokenEndpoint, tokenData, {
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded'
@@ -421,7 +416,6 @@ async function exchangeCodeForTokens(authCode, redirectUri, codeVerifier, contex
             refresh_token: response.data.refresh_token,
             expires_in: response.data.expires_in
         };
-
     } catch (error) {
         context.log.error('トークン交換でエラーが発生しました:', error.response?.data || error.message);
         return {
@@ -435,10 +429,10 @@ async function exchangeCodeForTokens(authCode, redirectUri, codeVerifier, contex
 async function getUserInfo(accessToken, context) {
     try {
         context.log('ユーザー情報を取得中...');
-        
+
         const response = await axios.get('https://graph.microsoft.com/v1.0/me', {
             headers: {
-                'Authorization': `Bearer ${accessToken}`,
+                Authorization: `Bearer ${accessToken}`,
                 'Content-Type': 'application/json'
             }
         });
@@ -449,7 +443,6 @@ async function getUserInfo(accessToken, context) {
             userPrincipalName: response.data.userPrincipalName,
             id: response.data.id
         };
-
     } catch (error) {
         context.log.error('ユーザー情報取得でエラーが発生しました:', error.response?.data || error.message);
         return {
@@ -463,10 +456,10 @@ async function getUserInfo(accessToken, context) {
 async function saveRefreshTokenToKeyVault(userPrincipalName, refreshToken, context) {
     try {
         context.log(`Key Vaultにトークンを保存中: ${userPrincipalName}`);
-        
+
         // ユーザーのUPNをシークレット名として使用
         const secretName = userPrincipalName;
-        
+
         await secretClient.setSecret(secretName, refreshToken, {
             tags: {
                 purpose: 'onedrive_refresh_token',
@@ -476,11 +469,10 @@ async function saveRefreshTokenToKeyVault(userPrincipalName, refreshToken, conte
         });
 
         context.log(`トークンが正常に保存されました: ${secretName}`);
-        
+
         return {
             success: true
         };
-
     } catch (error) {
         context.log.error('Key Vault保存でエラーが発生しました:', error.message);
         return {
@@ -644,7 +636,7 @@ function parseState(state) {
 async function getBotFrameworkToken(context) {
     const botId = process.env.BOT_ID;
     const botPassword = process.env.BOT_PASSWORD;
-    
+
     if (!botId || !botPassword) {
         context.log.warn('BOT_IDまたはBOT_PASSWORDが設定されていません。Teams通知をスキップします。');
         return null;
@@ -652,7 +644,7 @@ async function getBotFrameworkToken(context) {
 
     try {
         const tokenEndpoint = 'https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token';
-        
+
         const tokenData = new URLSearchParams({
             grant_type: 'client_credentials',
             client_id: botId,
@@ -661,7 +653,7 @@ async function getBotFrameworkToken(context) {
         });
 
         context.log('Bot Framework Tokenを取得中...');
-        
+
         const response = await axios.post(tokenEndpoint, tokenData.toString(), {
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded'
@@ -672,10 +664,10 @@ async function getBotFrameworkToken(context) {
         if (response.data && response.data.access_token) {
             context.log('Bot Framework Tokenの取得に成功しました');
             return response.data.access_token;
-        } else {
-            context.log.error('Bot Framework Tokenの取得に失敗: レスポンスにaccess_tokenがありません');
-            return null;
         }
+
+        context.log.error('Bot Framework Tokenの取得に失敗: レスポンスにaccess_tokenがありません');
+        return null;
     } catch (error) {
         context.log.error('Bot Framework Tokenの取得に失敗しました:', error.message);
         return null;
@@ -694,14 +686,9 @@ async function sendMessageToTeams({ conversationId, serviceUrl, userId, message,
     try {
         // DM送信の場合は、conversationIdを作成する必要がある
         let targetConversationId = conversationId;
-        
+
         if (sendAsDM && userPrincipalName) {
-            // DM送信の場合は、ユーザーとの会話IDを作成
-            // Bot Frameworkでは、ユーザーとのDM会話IDは作成する必要がある
-            // ここでは簡易的に、既存のconversationIdを使用するか、新規作成する
-            // 実際の実装では、Bot FrameworkのCreate Conversation APIを使用する必要がある
             context.log.warn('DM送信は現在サポートされていません。チャネル送信にフォールバックします。');
-            // DM送信は後で実装する場合は、Create Conversation APIを使用
             return;
         }
 
@@ -712,7 +699,7 @@ async function sendMessageToTeams({ conversationId, serviceUrl, userId, message,
 
         // Teams Bot APIのエンドポイント
         const teamsApiUrl = `${serviceUrl}v3/conversations/${targetConversationId}/activities`;
-        
+
         context.log(`Teams Bot APIにメッセージを送信: ${teamsApiUrl}`);
 
         const messagePayload = {
@@ -722,7 +709,7 @@ async function sendMessageToTeams({ conversationId, serviceUrl, userId, message,
 
         await axios.post(teamsApiUrl, messagePayload, {
             headers: {
-                'Authorization': `Bearer ${botToken}`,
+                Authorization: `Bearer ${botToken}`,
                 'Content-Type': 'application/json'
             },
             timeout: 10000
@@ -750,13 +737,13 @@ async function sendErrorToTeams({ errorCode, errorDescription, userPrincipalName
 
     try {
         context.log(`エラーをTeamsに通知: ${errorCode}`);
-        
+
         const errorMessage = `❌ 認証エラーが発生しました\n\nエラーコード: ${errorCode}\nエラー内容: ${errorDescription}\n\nもう一度お試しいただくか、管理者にお問い合わせください。`;
-        
+
         // conversationIdとserviceUrlが指定されている場合のみ送信
         if (conversationId && serviceUrl) {
             const teamsApiUrl = `${serviceUrl}v3/conversations/${conversationId}/activities`;
-            
+
             const messagePayload = {
                 type: 'message',
                 text: errorMessage
@@ -764,7 +751,7 @@ async function sendErrorToTeams({ errorCode, errorDescription, userPrincipalName
 
             await axios.post(teamsApiUrl, messagePayload, {
                 headers: {
-                    'Authorization': `Bearer ${botToken}`,
+                    Authorization: `Bearer ${botToken}`,
                     'Content-Type': 'application/json'
                 },
                 timeout: 10000
@@ -780,5 +767,10 @@ async function sendErrorToTeams({ errorCode, errorDescription, userPrincipalName
     }
 }
 
-module.exports = authTokenHandler;
+app.http('authTokenHandler', {
+    methods: ['GET', 'POST'],
+    authLevel: 'anonymous',
+    handler: authTokenHandler
+});
+
 

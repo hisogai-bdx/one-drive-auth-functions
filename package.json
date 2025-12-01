@@ -2,7 +2,7 @@
   "name": "onedrive-auth-verification",
   "version": "1.0.0",
   "description": "ワンタイム同意モデル検証用Azure Functions",
-  "main": "index.js",
+  "main": "src/functions/*.js",
   "scripts": {
     "start": "func start",
     "test": "echo \"Error: no test specified\" && exit 1"
